@@ -22,10 +22,10 @@ init(autoreset=True)
 
 try:
     import lxml  # noqa: F401
-
-    LXML_AVAILABLE = True
 except ImportError:
     LXML_AVAILABLE = False
+else:
+    LXML_AVAILABLE = True
 
 
 # -----------------------------------------------------------------------------
@@ -40,7 +40,7 @@ class Config:
     output_path: Path = Path("KhiScrape")  # Empty string = current directory
     artworks_directory: str = "Artworks"  # Empty string = no subdirectory
     max_name_bytes: int = 255
-    invalid_chars_pattern: str = r'[\\/*?:"<>|]'
+    invalid_chars_pattern: str = r'[\\/*?:"<>|\x00-\x1f]'
     invalid_chars_replacement: str = "_"
     max_concurrency: int = 4
     rate_limit: float = 2.0  # requests per second
@@ -49,7 +49,7 @@ class Config:
     max_retries: int = 3
     connection_timeout: float = 15.0
     read_timeout: float = 60.0
-    total_timeout: float = 180.0
+    total_timeout: float = 300.0
     html_parser: str = field(
         default_factory=lambda: "lxml" if LXML_AVAILABLE else "html.parser"
     )
@@ -228,12 +228,8 @@ class PathSanitizer:
         if len(encoded) <= max_bytes:
             return text
 
-        truncated = encoded[:max_bytes]
-        # Avoid breaking UTF-8 sequences
-        while truncated and truncated[-1] & 0x80 and not (truncated[-1] & 0x40):
-            truncated = truncated[:-1]
-
-        return truncated.decode("utf-8", errors="ignore")
+        # Drops any incomplete trailing UTF-8 sequence
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
     @staticmethod
     def sanitize_name(name: str, config: Config) -> str:
@@ -694,7 +690,8 @@ class BaseDownloader:
                             f"Size mismatch: expected {content_length}, got {actual_size}"
                         )
 
-                    temp_path.rename(file_path)
+                    # On Windows, rename() fails if file_path exists
+                    temp_path.replace(file_path)
                     item.file_size = actual_size
 
                     if file_exists:
@@ -760,6 +757,8 @@ class ArtworkDownloader(BaseDownloader):
                     artwork = ArtworkInfo(download_url=img_url, filename=filename)
                     artworks.append(artwork)
                     self.logger.debug(f"Found artwork: {filename} -> {img_url}")
+                else:
+                    self.logger.warning("Skipping album image without link")
 
         except Exception as e:
             self.logger.warning(
@@ -839,6 +838,10 @@ class TrackDownloader(BaseDownloader):
         }
         return len(disc_numbers) > 1
 
+    def _digit_width(self, count: int) -> int:
+        """Calculate the digit width needed to represent count."""
+        return len(str(count))
+
     def _calculate_track_padding(
         self, tracks: list[TrackInfo], is_multi_disc: bool
     ) -> dict[int | None, int]:
@@ -859,26 +862,12 @@ class TrackDownloader(BaseDownloader):
         if not is_multi_disc:
             # Single disc: use total track count
             total_tracks = len(tracks)
-            if total_tracks < 10:
-                return {None: 1}
-            elif total_tracks < 100:
-                return {None: 2}
-            elif total_tracks < 1000:
-                return {None: 3}
-            else:
-                return {None: 4}
+            return {None: self._digit_width(total_tracks)}
 
         if self.config.padding_mode == "total":
             # Total padding: use total number of tracks across all discs
             total_tracks = len(tracks)
-            if total_tracks < 10:
-                padding = 1
-            elif total_tracks < 100:
-                padding = 2
-            elif total_tracks < 1000:
-                padding = 3
-            else:
-                padding = 4
+            padding = self._digit_width(total_tracks)
 
             disc_numbers = {
                 track.disc_number for track in tracks if track.disc_number is not None
@@ -897,14 +886,7 @@ class TrackDownloader(BaseDownloader):
             padding_dict = {}
             for disc_num, disc_track_list in disc_tracks.items():
                 max_track_in_disc = max(track.number for track in disc_track_list)
-                if max_track_in_disc < 10:
-                    padding_dict[disc_num] = 1
-                elif max_track_in_disc < 100:
-                    padding_dict[disc_num] = 2
-                elif max_track_in_disc < 1000:
-                    padding_dict[disc_num] = 3
-                else:
-                    padding_dict[disc_num] = 4
+                padding_dict[disc_num] = self._digit_width(max_track_in_disc)
 
             return padding_dict
 
@@ -978,60 +960,35 @@ class TrackDownloader(BaseDownloader):
             self.logger.error("No track rows found")
             return tracks
 
-        first_row_cells = rows[0].find_all("td")
-        self.logger.debug(f"First row has {len(first_row_cells)} cells")
+        # Map header labels to column indices (accounting for colspan)
+        column_indices = {}
+        column = 0
+        for header_cell in tracklist_table.find("tr").find_all("th"):
+            label = header_cell.get_text().strip()
+            if label:
+                column_indices[label] = column
+            column += int(header_cell.get("colspan", 1))
 
-        has_disc_numbers = False
-        has_track_numbers = False
-        track_name_index = None
-
-        for i, cell in enumerate(first_row_cells):
-            if cell.get("class") and "clickable-row" in cell.get("class"):
-                track_link = cell.find("a", href=True)
-                if track_link:
-                    cell_text = cell.get_text().strip()
-                    is_duration = (
-                        ":" in cell_text and any(c.isdigit() for c in cell_text)
-                    ) or "MB" in cell_text
-                    if not is_duration:
-                        track_name_index = i
-                        self.logger.debug(
-                            f"Track name found at index {i}: '{cell_text}'"
-                        )
-                        break
+        disc_index = column_indices.get("CD")
+        track_number_index = column_indices.get("#")
+        track_name_index = column_indices.get("Song Name")
 
         if track_name_index is None:
-            self.logger.error("Could not find track name column")
+            self.logger.error(
+                f"Could not find track name column (header: {list(column_indices)})"
+            )
             return tracks
 
-        if track_name_index >= 3:
-            # Structure: [play, disc, track_num, name, ...]
-            has_disc_numbers = True
-            has_track_numbers = True
-            self.logger.debug("Detected structure: with disc numbers and track numbers")
-        elif track_name_index == 2:
-            prev_cell = first_row_cells[1]
-            prev_text = prev_cell.get_text().strip().rstrip(".")
-            if prev_text and (
-                prev_text.isdigit()
-                or (prev_text[:-1].isdigit() and prev_text.endswith("."))
-            ):
-                has_track_numbers = True
-                self.logger.debug(
-                    "Detected structure: with track numbers, no disc numbers"
-                )
-            else:
-                self.logger.debug("Detected structure: no disc or track numbers")
-        elif track_name_index == 1:
-            self.logger.debug(
-                "Detected structure: no disc or track numbers (minimal columns)"
-            )
+        self.logger.debug(
+            f"Detected columns: disc={disc_index}, track={track_number_index}, name={track_name_index}"
+        )
 
+        base_url = URL(album_url)
         current_track_number = 1
 
         for row in rows:
             cells = row.find_all("td")
-            if not cells:
+            if len(cells) <= track_name_index:
                 continue
 
             disc_number = None
@@ -1040,61 +997,26 @@ class TrackDownloader(BaseDownloader):
             track_url = None
 
             try:
-                if has_disc_numbers and len(cells) > 3:
-                    # Structure: [play, disc, track_num, name, ...]
-                    disc_cell = cells[1]
-                    track_number_cell = cells[2]
-                    track_name_cell = cells[3]
-
-                    disc_text = disc_cell.get_text().strip()
+                if disc_index is not None:
+                    disc_text = cells[disc_index].get_text().strip()
                     try:
                         disc_number = int(disc_text)
                     except ValueError:
                         pass
 
-                    track_number_text = track_number_cell.get_text().strip().rstrip(".")
+                if track_number_index is not None:
+                    track_number_text = (
+                        cells[track_number_index].get_text().strip().rstrip(".")
+                    )
                     try:
                         track_number = int(track_number_text)
                     except ValueError:
                         pass
 
-                elif has_track_numbers and len(cells) > 2:
-                    # Structure: [play, track_num, name, ...]
-                    track_number_cell = cells[1]
-                    track_name_cell = cells[2]
-
-                    track_number_text = track_number_cell.get_text().strip().rstrip(".")
-                    try:
-                        track_number = int(track_number_text)
-                    except ValueError:
-                        pass
-
-                elif len(cells) > 1:
-                    # Structure: [play, name, ...] - no disc or track numbers
-                    for cell in cells[1:]:
-                        if cell.get("class") and "clickable-row" in cell.get("class"):
-                            track_link = cell.find("a", href=True)
-                            if track_link:
-                                cell_text = cell.get_text().strip()
-                                if (
-                                    is_duration := (
-                                        ":" in cell_text
-                                        and any(c.isdigit() for c in cell_text)
-                                    )
-                                    or "MB" in cell_text
-                                ):
-                                    continue
-                                track_name_cell = cell
-                                break
-                    else:
-                        track_name_cell = cells[1] if len(cells) > 1 else None
-
-                if track_name_cell:
-                    track_link = track_name_cell.find("a", href=True)
-                    if track_link:
-                        track_name = track_link.get_text().strip()
-                        base_url = URL(album_url)
-                        track_url = str(base_url.join(URL(track_link["href"])))
+                track_link = cells[track_name_index].find("a", href=True)
+                if track_link:
+                    track_name = track_link.get_text().strip()
+                    track_url = str(base_url.join(URL(track_link["href"])))
 
                 if track_name and track_url:
                     track = TrackInfo(
@@ -1275,37 +1197,43 @@ class KhinsiderDownloader:
 
         return str(URL(self.config.base_album_url) / album_id)
 
+    def _extract_name_from_heading(self, soup: BeautifulSoup) -> str | None:
+        """Extract the album heading text from the page content."""
+        element = soup.select_one("#pageContent h2")
+        return element.get_text().strip() if element else None
+
+    def _extract_name_from_title(self, soup: BeautifulSoup) -> str | None:
+        """Extract the page title text."""
+        element = soup.find("title")
+        return element.get_text().strip() if element else None
+
+    def _extract_name_from_meta(self, soup: BeautifulSoup) -> str | None:
+        """Extract the meta description text."""
+        element = soup.find("meta", {"name": "description"})
+        return element.get("content", "").strip() if element else None
+
     async def _get_album_name(self, soup: BeautifulSoup, album_url: str) -> str:
         """Extract album name from HTML with fallbacks."""
         # Try multiple strategies to extract album name
         strategies = [
-            # Strategy 1: h2 tag in pageContent
-            lambda: soup.select_one("#pageContent h2"),
-            # Strategy 2: title tag
-            lambda: soup.find("title"),
-            # Strategy 3: meta description
-            lambda: soup.find("meta", {"name": "description"}),  # needs fix
+            self._extract_name_from_heading,
+            self._extract_name_from_title,
+            self._extract_name_from_meta,
         ]
 
         for strategy in strategies:
-            element = strategy()
-            if element:
-                text = (
-                    element.get_text().strip()
-                    if hasattr(element, "get_text")
-                    else element.get("content", "")
-                )
-                if text:
-                    clean_text = re.sub(r"\s+", " ", text)
-                    clean_text = re.sub(r"MP3 - Download.*", "", clean_text)
-                    clean_text = clean_text.strip()
-                    if clean_text:
-                        self.logger.debug(
-                            f"Extracted album name via {strategy.__name__}: {clean_text}"
-                        )
-                        return PathSanitizer.sanitize_and_limit_directory(
-                            clean_text, self.config
-                        )
+            text = strategy(soup)
+            if text:
+                clean_text = re.sub(r"\s+", " ", text)
+                clean_text = re.sub(r"MP3 - Download.*", "", clean_text)
+                clean_text = clean_text.strip()
+                if clean_text:
+                    self.logger.debug(
+                        f"Extracted album name via {strategy.__name__}: {clean_text}"
+                    )
+                    return PathSanitizer.sanitize_and_limit_directory(
+                        clean_text, self.config
+                    )
 
         # Fallback: use URL path
         url_obj = URL(album_url)
@@ -1395,12 +1323,12 @@ class KhinsiderDownloader:
             else:  # disc mode
                 padding_info = []
                 for disc_num in disc_numbers:
-                    padding = padding_dict.get(disc_num, 2)
+                    padding = padding_dict.get(disc_num, 3)
                     padding_info.append(f"Disc {disc_num}: {padding} digit(s)")
                 lines.append(("Track Padding", ", ".join(padding_info), "key_value"))
         else:
             # Single disc
-            padding = padding_dict.get(None, 2)
+            padding = padding_dict.get(None, 3)
             lines.append(("Track Padding", f"{padding} digit(s)", "key_value"))
 
         if self.config.track_padding is None:
@@ -1662,6 +1590,9 @@ Examples:
     summary_lines.append(("=" * 60, "separator"))
 
     _emit_report_lines(logger, summary_lines)
+
+    if successful_albums == 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
