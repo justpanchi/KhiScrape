@@ -1053,23 +1053,18 @@ class TrackDownloader(BaseDownloader):
 
         soup = self._make_soup(html)
 
-        download_links = []
-        for link in soup.find_all("a", href=True):
-            href = link["href"]
-            text = link.get_text().strip().lower()
-
-            if any(
-                f"download as {fmt}" in text for fmt in self.config.preferred_formats
-            ):
-                download_links.append((href, text))
+        download_links = [
+            (link["href"], URL(link["href"]).suffix.removeprefix(".").lower())
+            for link in soup.select("a[href]:has(.songDownloadLink)")
+        ]
 
         self.logger.debug(
             f"{specific_context}: Found {len(download_links)} download link(s)"
         )
 
         for fmt in self.config.preferred_formats:
-            for href, text in download_links:
-                if f"download as {fmt}" in text:
+            for href, extension in download_links:
+                if extension == fmt:
                     base_url = URL(track.page_url)
                     download_url = str(base_url.join(URL(href)))
                     self.logger.debug(
